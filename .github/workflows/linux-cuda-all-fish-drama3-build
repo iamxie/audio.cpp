@@ -1,0 +1,172 @@
+name: audio.cpp CUDA Build (fish_drama3)
+
+# 用途：在你 fork 的 0xShug0/audio.cpp 上，定時追上游的正式版 tag，
+#       編譯「只含 fish_drama3 模型」的全 CUDA-arch binary，打包成可攜 tarball 發 Release。
+#       之後在任何 RunPod / Colab 機器上 wget 下來即可跑 Drama-3 GGUF，不用再編譯。
+#
+# 與你 llama.cpp 那份的差異（都是實測在 Colab T4 驗證過的重點）：
+#   1. 上游是 0xShug0/audio.cpp，tag 格式是 v<major>.<minor>.<patch>（不是 b<數字>）
+#   2. 有 submodule（external/audio.cpp-server-frontends），checkout tag 後要 submodule update
+#   3. audio.cpp 需要 gcc-13 以上（ubuntu-22.04 預設 gcc-11，要裝）
+#   4. CUDA 選項是 -DENGINE_ENABLE_CUDA=ON（不是 GGML_CUDA）
+#   5. 只編 fish_drama3 一個模型：-DAUDIOCPP_MODEL_SET=custom -DAUDIOCPP_MODELS=fish_drama3
+#   6. build target 是 audiocpp_cli / audiocpp_server / audiocpp_gguf
+#   7. 可攜性：-DENGINE_ENABLE_NATIVE_CPU=OFF（不要把 runner 的 CPU 指令集烤進去，
+#      否則換一台 CPU 的主機可能 SIGILL）＋ 靜態連結 libstdc++/libgcc
+#   8. CUDA runtime 動態連結，所以打包時把 libcudart/libcublas 等一起塞進 tarball，
+#      並用 patchelf 設 rpath=$ORIGIN/lib，下載端不必自備對應版本的 CUDA。
+#
+# 注意：單一 job 編「全 arch」在免費 runner（2 核）上很慢，可能逼近 6 小時上限。
+#       你 llama.cpp 編 7 個 arch 能過，這份理論上也能過，但若逾時，
+#       把 env.CUDA_ARCHS 的 arch 砍到你實際會租的幾張卡即可。
+
+on:
+  schedule:
+    - cron: '0 3 * * *'   # 每天 UTC 03:00（台灣 11:00）自動對上游
+  workflow_dispatch:       # 手動按鈕，強制重編最新 tag
+
+permissions:
+  contents: write   # softprops/action-gh-release 發 Release 需要
+
+env:
+  # 你實際會用到的卡：75=T4, 80=A100, 86=3090/A10, 89=L4/4090,
+  #                   90=H100/H200, 100=B200, 120=RTX 5090/PRO 4500(Blackwell)
+  CUDA_ARCHS: "75;80;86;89;90;100;120"
+  CUDA_VER: "13-0"                 # apt 套件版本（cuda-toolkit-13-0）
+  CUDA_ROOT: "/usr/local/cuda-13.0"
+  BUILD_TARGETS: "audiocpp_cli audiocpp_server audiocpp_gguf"
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Sync upstream and pick latest release tag
+        id: check_tag
+        run: |
+          git remote add upstream https://github.com/0xShug0/audio.cpp.git
+          git fetch upstream --tags --force
+          # 只取乾淨的正式版 tag：v<數字>.<數字>.<數字>，排除 v0.9.8-mr3-acemusic 這類後綴
+          LATEST_TAG=$(git tag -l 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
+          if [ -z "$LATEST_TAG" ]; then
+            echo "找不到 v<x.y.z> 格式的 tag，中止。"; exit 1
+          fi
+          echo "最新上游版本：$LATEST_TAG"
+          echo "TAG=$LATEST_TAG" >> "$GITHUB_ENV"
+          # 已經發佈過就跳過（手動觸發時強制重編）。一定要指定 --repo，
+          # 否則加了 upstream remote 之後 gh 會去查上游的 Release。
+          if gh release view "$LATEST_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+             && [ "${{ github.event_name }}" != "workflow_dispatch" ]; then
+            echo "$LATEST_TAG 已發佈過，跳過本次。"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            git checkout "$LATEST_TAG"
+            # checkout tag 之後補拉 submodule（.gitmodules 用的是 https，不需要 SSH）
+            git submodule update --init --recursive
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Free up disk space
+        if: steps.check_tag.outputs.skip != 'true'
+        run: |
+          # CUDA toolkit + cublas 很吃空間，先清掉 runner 預載的大東西
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Install build tools (gcc-13, cmake, ninja, patchelf)
+        if: steps.check_tag.outputs.skip != 'true'
+        run: |
+          sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test
+          sudo apt-get update
+          sudo apt-get install -y gcc-13 g++-13 cmake ninja-build patchelf libssl-dev
+
+      - name: Install CUDA Toolkit ${{ env.CUDA_VER }}
+        if: steps.check_tag.outputs.skip != 'true'
+        run: |
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          sudo apt-get update
+          sudo apt-get install -y cuda-toolkit-${CUDA_VER} libnccl2 libnccl-dev
+
+      - name: Configure
+        if: steps.check_tag.outputs.skip != 'true'
+        env:
+          CC: gcc-13
+          CXX: g++-13
+          CUDAHOSTCXX: g++-13
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DENGINE_ENABLE_CUDA=ON \
+            -DENGINE_ENABLE_VULKAN=OFF \
+            -DENGINE_ENABLE_NATIVE_CPU=OFF \
+            -DENGINE_BUILD_TESTS=OFF \
+            -DCUDAToolkit_ROOT="${CUDA_ROOT}" \
+            -DCMAKE_CUDA_COMPILER="${CUDA_ROOT}/bin/nvcc" \
+            -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHS}" \
+            -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc" \
+            -DAUDIOCPP_MODEL_SET=custom \
+            -DAUDIOCPP_MODELS=fish_drama3 \
+            -DAUDIOCPP_VERSION="${TAG}"
+          # 想完全比照上游 release 的話，可再加（我沒實測過，先留註解）：
+          #   -DAUDIOCPP_DEPLOYMENT_BUILD=ON -DAUDIOCPP_BUILD_NATIVE_MODEL_MANAGER=ON
+          #   -DENGINE_ENABLE_LLAMAFILE=ON -DENGINE_ENABLE_CUDA_GRAPHS=ON -DAUDIOCPP_USE_SYSTEM_OPENSSL=ON
+
+      - name: Build
+        if: steps.check_tag.outputs.skip != 'true'
+        run: cmake --build build --config Release -j"$(nproc)" --target ${{ env.BUILD_TARGETS }}
+
+      - name: Package (binary + bundled CUDA libs, rpath=$ORIGIN/lib)
+        if: steps.check_tag.outputs.skip != 'true'
+        run: |
+          mkdir -p dist/lib
+          cp build/bin/audiocpp_cli build/bin/audiocpp_server build/bin/audiocpp_gguf dist/
+          cp -r model_specs dist/            # GGUF 已內嵌 spec，這裡附上以防萬一
+          # 把三個執行檔用到的 CUDA runtime .so 連同 soname 一起複製進 dist/lib
+          for b in dist/audiocpp_cli dist/audiocpp_server dist/audiocpp_gguf; do
+            ldd "$b" | awk '/=>/ && /cuda|cublas|cublasLt|nvrtc|nccl/ {print $1" "$3}'
+          done | sort -u | while read -r name path; do
+            [ -n "$path" ] && cp -Lv "$path" "dist/lib/$name"
+          done
+          # 設 rpath，讓執行檔從自己旁邊的 lib/ 載入 CUDA runtime，下載端不必自備
+          for b in dist/audiocpp_cli dist/audiocpp_server dist/audiocpp_gguf; do
+            patchelf --set-rpath '$ORIGIN/lib' "$b"
+          done
+          sha256sum dist/audiocpp_* > dist/SHA256SUMS
+          tar -czf "audiocpp-${TAG}-linux-x64-cuda13.tar.gz" -C dist .
+          echo "== 打包內容 =="; ls -la dist dist/lib
+          echo "== tarball =="; ls -la audiocpp-${TAG}-linux-x64-cuda13.tar.gz
+
+      - name: Upload artifact
+        if: steps.check_tag.outputs.skip != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: audiocpp-${{ env.TAG }}-linux-x64-cuda13
+          path: audiocpp-${{ env.TAG }}-linux-x64-cuda13.tar.gz
+
+      - name: Create GitHub Release
+        if: steps.check_tag.outputs.skip != 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: audio.cpp ${{ env.TAG }} (CUDA 13, fish_drama3)
+          body: |
+            ### 編譯資訊
+            - 來源：0xShug0/audio.cpp @ `${{ env.TAG }}`
+            - CUDA：13.0，arch `${{ env.CUDA_ARCHS }}`
+            - 模型：只含 `fish_drama3`（custom model set）
+            - 執行檔：audiocpp_cli / audiocpp_server / audiocpp_gguf
+            - 可攜：CPU 非 native、靜態 libstdc++/libgcc、CUDA runtime 隨附於 `lib/`（rpath=$ORIGIN/lib）
+          draft: false
+          prerelease: false
+          files: |
+            audiocpp-*-linux-x64-cuda13.tar.gz
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
