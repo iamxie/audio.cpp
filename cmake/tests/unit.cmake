@@ -116,6 +116,12 @@ if (ENGINE_ENABLE_METAL)
     set_tests_properties(col2im_channel_fast_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
+# metal_q8_pair_matvec (Metal only): opt-in Q8_0 two-row matvec lowering
+if (ENGINE_ENABLE_METAL)
+    add_engine_test(metal_q8_pair_matvec_test tests/unittests/test_metal_q8_pair_matvec.cpp)
+    set_tests_properties(metal_q8_pair_matvec_test PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
 # convnext_modules
 add_engine_test(convnext_modules_test
     tests/unittests/test_convnext_modules.cpp
@@ -263,6 +269,11 @@ add_engine_test(model_routing_test
 add_engine_test(model_spec_system_test tests/unittests/test_model_spec_system.cpp)
 target_compile_definitions(model_spec_system_test
     PRIVATE AUDIOCPP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+
+# Apple positional reads on synthetic GGUF expert banks
+if (APPLE)
+    add_engine_test(apple_expert_reader_test tests/unittests/test_apple_expert_reader.cpp)
+endif()
 
 # moe_engine
 add_engine_test(moe_engine_test tests/unittests/test_moe_engine.cpp --log)

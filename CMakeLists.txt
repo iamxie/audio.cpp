@@ -704,7 +704,7 @@ add_library(engine_core OBJECT
     src/framework/modules/speech_encoders/wavlm_encoder.cpp
     src/framework/modules/speech_encoders/sanm.cpp
     src/framework/modules/optimizations/fast_conv_modules.cpp
-    src/framework/modules/optimizations/conv1d_direct.cpp
+    src/framework/modules/conv1d_direct.cpp
     src/framework/modules/optimizations/fast_projection_modules.cpp
     src/framework/modules/recurrent_modules.cpp
     src/framework/modules/streaming_conv_modules.cpp
@@ -1456,6 +1456,21 @@ audiocpp_add_model(chotu_tts
 if (MSVC)
     target_compile_options(engine_model_chotu_tts PRIVATE /utf-8)
 endif()
+
+audiocpp_add_model(mesm_tts
+    SOURCES
+        src/community_models/mesm_tts/assets.cpp
+        src/community_models/mesm_tts/frontend.cpp
+        src/community_models/mesm_tts/text_side.cpp
+        src/community_models/mesm_tts/decoder.cpp
+        src/community_models/mesm_tts/weights.cpp
+        src/community_models/mesm_tts/vocoder.cpp
+        src/community_models/mesm_tts/session.cpp
+    INCLUDES
+        engine/community_models/mesm_tts/session.h
+    LOADERS
+        engine::community_models::mesm_tts::make_mesm_tts_loader
+)
 
 audiocpp_add_model(tiny_voca
     SOURCES
